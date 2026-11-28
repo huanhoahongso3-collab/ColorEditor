@@ -1,0 +1,125 @@
+uniform shader imageInput;
+uniform shader maskInput;
+uniform float hasMask;
+
+// Global Master adjustments
+uniform float masterHue;
+uniform float masterSat;
+uniform float masterLum;
+
+// 6 chromatic channels: Reds(0), Yellows(1), Greens(2), Cyans(3), Blues(4), Magentas(5)
+uniform float chHue[6];
+uniform float chSat[6];
+uniform float chLum[6];
+uniform float chCenter[6];
+uniform float chInner[6];
+uniform float chFeather[6];
+
+float3 rgb2hsl(float3 c) {
+    float cmin = min(c.r, min(c.g, c.b));
+    float cmax = max(c.r, max(c.g, c.b));
+    float delta = cmax - cmin;
+    float h = 0.0;
+    float s = 0.0;
+    float l = (cmax + cmin) * 0.5;
+
+    if (delta > 0.0001) {
+        s = (l < 0.5) ? (delta / (cmax + cmin)) : (delta / (2.0 - cmax - cmin));
+        if (cmax == c.r) {
+            h = (c.g - c.b) / delta + (c.g < c.b ? 6.0 : 0.0);
+        } else if (cmax == c.g) {
+            h = (c.b - c.r) / delta + 2.0;
+        } else {
+            h = (c.r - c.g) / delta + 4.0;
+        }
+        h *= 60.0;
+    }
+    return float3(h, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+    if (t < 0.0) t += 1.0;
+    if (t > 1.0) t -= 1.0;
+    if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+    if (t < 0.5) return q;
+    if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    return p;
+}
+
+float3 hsl2rgb(float3 c) {
+    float h = mod(c.x, 360.0) / 360.0;
+    float s = clamp(c.y, 0.0, 1.0);
+    float l = clamp(c.z, 0.0, 1.0);
+
+    if (s <= 0.0001) {
+        return float3(l, l, l);
+    }
+
+    float q = (l < 0.5) ? (l * (1.0 + s)) : (l + s - l * s);
+    float p = 2.0 * l - q;
+    return float3(
+        hue2rgb(p, q, h + 1.0 / 3.0),
+        hue2rgb(p, q, h),
+        hue2rgb(p, q, h - 1.0 / 3.0)
+    );
+}
+
+float angularDistance(float a, float b) {
+    float d = abs(a - b);
+    return (d > 180.0) ? (360.0 - d) : d;
+}
+
+half4 main(float2 fragCoord) {
+    half4 src = imageInput.eval(fragCoord);
+    // Un-premultiply alpha for accurate HSL math
+    float alpha = max(float(src.a), 0.0001);
+    float3 rgb = clamp(float3(src.rgb) / alpha, 0.0, 1.0);
+
+    float maskWeight = 1.0;
+    if (hasMask > 0.5) {
+        half4 m = maskInput.eval(fragCoord);
+        maskWeight = float(m.r);
+    }
+
+    if (maskWeight <= 0.001) {
+        return src;
+    }
+
+    float3 hsl = rgb2hsl(rgb);
+    float totalHueDelta = masterHue;
+    float totalSatDelta = masterSat;
+    float totalLumDelta = masterLum;
+
+    // Only apply chromatic channel adjustments to pixels that have noticeable saturation
+    float chromaGate = smoothstep(0.02, 0.10, hsl.y);
+
+    for (int i = 0; i < 6; i++) {
+        float dist = angularDistance(hsl.x, chCenter[i]);
+        float inner = chInner[i];
+        float outer = inner + max(chFeather[i], 0.5);
+        float w = (1.0 - smoothstep(inner, outer, dist)) * chromaGate;
+        totalHueDelta += chHue[i] * w;
+        totalSatDelta += chSat[i] * w;
+        totalLumDelta += chLum[i] * w;
+    }
+
+    hsl.x = mod(hsl.x + totalHueDelta * maskWeight + 360.0, 360.0);
+
+    // Photoshop-like saturation scaling: positive boosts vibrance/density smoothly, negative desaturates
+    float satDelta = totalSatDelta * maskWeight;
+    if (satDelta >= 0.0) {
+        hsl.y = clamp(hsl.y + (1.0 - hsl.y) * satDelta, 0.0, 1.0);
+    } else {
+        hsl.y = clamp(hsl.y * (1.0 + satDelta), 0.0, 1.0);
+    }
+
+    float lumDelta = totalLumDelta * maskWeight;
+    if (lumDelta >= 0.0) {
+        hsl.z = clamp(hsl.z + (1.0 - hsl.z) * lumDelta * 0.65, 0.0, 1.0);
+    } else {
+        hsl.z = clamp(hsl.z * (1.0 + lumDelta * 0.65), 0.0, 1.0);
+    }
+
+    float3 outRgb = hsl2rgb(hsl);
+    return half4(half3(outRgb * float(src.a)), src.a);
+}
